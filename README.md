@@ -1,9 +1,9 @@
-# Qwen4-35B-A3B NVFP4 on One DGX Spark: 179 tok/s single, 481 tok/s at 4
+# Qwen4-35B-A3B NVFP4 on One DGX Spark: 174 tok/s single, 472 tok/s at 4, with prefix caching
 
 My production setup for [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) on one
 NVIDIA DGX Spark (GB10): SGLang's Qwen4 day-0 image with RadixArk's
 [DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 262K context, 4 concurrent users, thinking, tool
-calls and images. No patches, no custom build: a pinned stock image, two downloads and one launch script.
+calls and images, with prefix caching so agent turns reuse their history. No patches, no custom build: a pinned stock image, two downloads and one launch script.
 
 On my Spark it decodes faster than my tuned [Qwen3.8 Flash-Next TensorFold setup](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next)
 (153 / 403 tok/s) and about 3x faster than the same checkpoint on vLLM with MTP.
@@ -11,14 +11,14 @@ On my Spark it decodes faster than my tuned [Qwen3.8 Flash-Next TensorFold setup
 ## sparkDash Decode Bench
 
 Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash) 1.8.6 `DecodeBench` on the Spark itself (no network hop),
-4 December 2026. 400 output tokens per request, temperature 0, thinking off, warmed up first. Aggregate decode tok/s, median
-of three runs.
+4 December 2026, with the prefix cache on (this recipe). 400 output tokens per request, temperature 0, thinking off, warmed up
+first. Aggregate decode tok/s, median of three runs (min–max in brackets).
 
 | Concurrent requests | Code | Prose |
 | ---: | ---: | ---: |
-| 1 | **178.7 tok/s** | **80.8 tok/s** |
-| 2 | **309.2 tok/s** | **125.1 tok/s** |
-| 4 | **480.7 tok/s** | **181.8 tok/s** |
+| 1 | **174.0 tok/s** (173.4–176.9) | **82.8 tok/s** (74.3–92.5) |
+| 2 | **313.9 tok/s** (282.1–314.3) | **123.0 tok/s** (110.3–123.2) |
+| 4 | **472.4 tok/s** (465.8–475.1) | **172.3 tok/s** (169.4–180.9) |
 
 Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose is the harder case.
 
@@ -26,16 +26,33 @@ Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose i
 
 | Setup | Code 1 / 2 / 4 | Prose 1 / 2 / 4 | TTFT 8K / 32K* |
 | --- | ---: | ---: | ---: |
-| **This recipe: SGLang + DFlash2, NVFP4** | **178.7 / 309.2 / 480.7** | **80.8 / 125.1 / 181.8** | 4.38 / 7.61 s |
+| **This recipe: SGLang + DFlash2, NVFP4, prefix cache** | **174.0 / 313.9 / 472.4** | **82.8 / 123.0 / 172.3** | 1.90 / 7.24 s |
+| Same, prefix cache off (my first version) | 178.7 / 309.2 / 480.7 | 80.8 / 125.1 / 181.8 | 1.89 / 7.21 s |
 | vLLM day-0 image, NVFP4, MTP=1, n-gram table in RAM | 56.9 / 110.6 / 189.7 | 52.9 / 96.3 / 152.5 | 1.34 / 5.13 s |
 | vLLM day-0 image, NVFP4, MTP=1, n-gram table on SSD | 49.9 / 86.7 / 151.1 | 42.3 / 74.4 / 139.3 | 1.36 / 5.22 s |
 | My Qwen3.8 Flash-Next on TensorFold (2 Dec) | 153.0 / 241.4 / 402.6 | 72.8 / 103.0 / 142.6 | – |
 
 \* sparkDash prefill test, single request, salted prompts so nothing is reused.
 
-**Trade-off to know about:** this recipe is decode-first. Prompt processing is slower than vLLM, and
-`--disable-radix-cache` means a long multi-turn agent conversation is re-read from scratch on every turn (vLLM's prefix cache
-avoids that). If your workload is mostly huge prompts with short answers, try the vLLM launcher in [`vllm/`](vllm/start-vllm.sh).
+With the cache on vs off, decode moves within run-to-run noise. The cold-prompt column is the same either way; the cache
+only helps when the start of a prompt repeats.
+
+### Prefix cache: why agents need it
+
+An agent resends the whole conversation every step. My first version ran with `--disable-radix-cache`, so every step re-read
+the full history and long agent runs got slower step by step. With the radix cache on, only the new part is processed:
+
+| 48K-token conversation | Time to first token | Tokens reused |
+| --- | ---: | ---: |
+| First request (cold) | 11.5 s | 0 |
+| Next agent turn (same history + new message) | **0.12 s** | 48,448 |
+
+On this hybrid model SGLang also checkpoints the linear-attention (GDN) state. `--mamba-track-interval 1024` (`MAMBA_TRACK`)
+checkpoints less often than the default 256; on my Spark 256 cost about 7% prose decode at 1 user and 1024 did not.
+Responses carry `usage.prompt_tokens_details.cached_tokens` (`--enable-cache-report`), so you can check reuse.
+
+**Trade-off to know about:** this recipe is decode-first. Cold prompt processing is slower than vLLM. If your workload is
+mostly huge new prompts with short answers, try the vLLM launcher in [`vllm/`](vllm/start-vllm.sh).
 
 ## What runs
 
@@ -48,6 +65,7 @@ avoids that). If your workload is mostly huge prompts with short answers, try th
 | Context | 262,144 tokens, 4 concurrent requests |
 | KV cache | BF16 (target and draft) |
 | n-gram table | in RAM (`--no-ple-offload-embedding`) |
+| Prefix cache | SGLang radix cache, linear-attention state checkpoint every 1024 tokens; KV pool 856K tokens |
 | Memory | `--mem-fraction-static 0.65`; lowest MemAvailable during the benchmark ~32 GiB |
 | Parsers | `qwen4` reasoning and tool-call parsers |
 
@@ -68,7 +86,7 @@ python3 scripts/canary.py      # thinking on/off, tool call, image, ~66K-token p
 ```
 
 Settings are env vars: `HOST`, `PORT`, `SERVED_NAME`, `CONTEXT_LENGTH`, `MAX_RUNNING`, `MEM_FRACTION`, `DRAFT_BLOCK`,
-`MODELS_DIR`, `IMAGE`, `RESTART_POLICY`. `DRY_RUN=1 ./start.sh` prints the full docker command. I run it on port 8001 behind
+`MAMBA_TRACK`, `MODELS_DIR`, `IMAGE`, `RESTART_POLICY`. `DRY_RUN=1 ./start.sh` prints the full docker command. I run it on port 8001 behind
 my own small OpenAI-compatible proxy that holds the API key. The server itself has **no API key**, so keep `HOST` on
 localhost, a LAN or a VPN you trust.
 
