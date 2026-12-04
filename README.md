@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B NVFP4 on One DGX Spark: 174 tok/s single, 472 tok/s at 4, with prefix caching
+# Qwen4-35B-A3B NVFP4 on One DGX Spark: 182 tok/s single, 532 tok/s at 4, with prefix caching
 
 My production setup for [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) on one
 NVIDIA DGX Spark (GB10): SGLang's Qwen4 day-0 image with RadixArk's
@@ -16,9 +16,9 @@ first. Aggregate decode tok/s, median of three runs (min–max in brackets).
 
 | Concurrent requests | Code | Prose |
 | ---: | ---: | ---: |
-| 1 | **174.0 tok/s** (173.4–176.9) | **82.8 tok/s** (74.3–92.5) |
-| 2 | **313.9 tok/s** (282.1–314.3) | **123.0 tok/s** (110.3–123.2) |
-| 4 | **472.4 tok/s** (465.8–475.1) | **172.3 tok/s** (169.4–180.9) |
+| 1 | **181.9 tok/s** (181.8–185.2) | **79.4 tok/s** (78.8–82.4) |
+| 2 | **318.7 tok/s** (313.1–327.1) | **125.8 tok/s** (121.3–126.6) |
+| 4 | **531.9 tok/s** (518.6–542.3) | **199.2 tok/s** (190.7–217.6) |
 
 Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose is the harder case.
 
@@ -26,7 +26,8 @@ Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose i
 
 | Setup | Code 1 / 2 / 4 | Prose 1 / 2 / 4 | TTFT 8K / 32K* |
 | --- | ---: | ---: | ---: |
-| **This recipe: SGLang + DFlash2, NVFP4, prefix cache** | **174.0 / 313.9 / 472.4** | **82.8 / 123.0 / 172.3** | 1.90 / 7.24 s |
+| **This recipe: SGLang + DFlash2, NVFP4, prefix cache, ReplaySSM verify** | **181.9 / 318.7 / 531.9** | **79.4 / 125.8 / 199.2** | 1.90 / 7.23 s |
+| Same without ReplaySSM | 174.0 / 313.9 / 472.4 | 82.8 / 123.0 / 172.3 | 1.90 / 7.24 s |
 | Same, prefix cache off (my first version) | 178.7 / 309.2 / 480.7 | 80.8 / 125.1 / 181.8 | 1.89 / 7.21 s |
 | vLLM day-0 image, NVFP4, MTP=1, n-gram table in RAM | 56.9 / 110.6 / 189.7 | 52.9 / 96.3 / 152.5 | 1.34 / 5.13 s |
 | vLLM day-0 image, NVFP4, MTP=1, n-gram table on SSD | 49.9 / 86.7 / 151.1 | 42.3 / 74.4 / 139.3 | 1.36 / 5.22 s |
@@ -36,6 +37,14 @@ Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose i
 
 With the cache on vs off, decode moves within run-to-run noise. The cold-prompt column is the same either way; the cache
 only helps when the start of a prompt repeats.
+
+### ReplaySSM verify
+
+`--enable-linear-replayssm-spec` changes how the GDN (linear-attention) layers check drafted tokens: instead of saving a full
+state snapshot for every draft position, it keeps a short window of raw inputs and replays it. It is exact (same outputs) and
+gave me +12% code / +16% prose at 4 users. I also screened adaptive speculation, fused QK-norm+RoPE, the FlashInfer CUTLASS
+MoE runner, draft block 6 and an FP8 KV cache: none beat the baseline on my Spark (the FlashInfer CuTe-DSL MoE runner does
+not start on GB10).
 
 ### Prefix cache: why agents need it
 

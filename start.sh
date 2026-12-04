@@ -42,6 +42,7 @@ args=(
   --cuda-graph-max-bs-decode "$MAX_RUNNING" --chunked-prefill-size "$PREFILL_CHUNK"
   --qsa-indexer-dtype fp8_e4m3
   --enable-cache-report --mamba-track-interval "$MAMBA_TRACK"
+  --enable-linear-replayssm-spec
   --speculative-algorithm DFLASH --speculative-draft-model-path /models/draft
   --speculative-dflash-block-size "$DRAFT_BLOCK" --speculative-draft-kv-cache-dtype bf16
   --speculative-use-block-verification
