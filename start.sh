@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Qwen4-35B-A3B NVFP4 + DFlash2 on one DGX Spark (GB10) with SGLang.
+# This is the exact flag set I run in production. All settings can be overridden with env vars.
+set -euo pipefail
+
+MODELS_DIR=${MODELS_DIR:-$HOME/qwen4}
+TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4}
+DRAFT_DIR=${DRAFT_DIR:-$MODELS_DIR/Qwen4-35B-A3B-Dflash2}
+# lmsysorg/sglang Qwen4 day-0 image, linux/arm64, pinned by digest (SGLang 0.5.24.dev1+gcd1dc28).
+IMAGE=${IMAGE:-lmsysorg/sglang@sha256:ee7b5f2e97a68a122f172f26bbb6bc76f7f3e505999f302059364fd4d44eefaf}
+NAME=${NAME:-qwen4-sglang}
+HOST=${HOST:-127.0.0.1}
+PORT=${PORT:-8000}
+SERVED_NAME=${SERVED_NAME:-qwen4-35b-a3b-nvfp4}
+CONTEXT_LENGTH=${CONTEXT_LENGTH:-262144}
+MAX_RUNNING=${MAX_RUNNING:-4}
+MEM_FRACTION=${MEM_FRACTION:-0.65}
+DRAFT_BLOCK=${DRAFT_BLOCK:-8}
+PREFILL_CHUNK=${PREFILL_CHUNK:-8192}
+RESTART_POLICY=${RESTART_POLICY:-unless-stopped}
+CACHE_DIR=${CACHE_DIR:-$MODELS_DIR/cache-sglang}
+
+if [[ $(find "$TARGET_DIR" -maxdepth 1 -name 'model-*-of-00011.safetensors' | wc -l) -ne 11 ]]; then
+  echo "Target checkpoint incomplete in $TARGET_DIR (run ./scripts/download.sh)" >&2
+  exit 1
+fi
+[[ -s $DRAFT_DIR/config.json && -s $DRAFT_DIR/model.safetensors ]] || {
+  echo "DFlash2 drafter missing in $DRAFT_DIR (run ./scripts/download.sh)" >&2
+  exit 1
+}
+mkdir -p "$CACHE_DIR"
+
+args=(
+  -m sglang.launch_server
+  --model-path /models/target --trust-remote-code --tp-size 1
+  --served-model-name "$SERVED_NAME" --host "$HOST" --port "$PORT"
+  --context-length "$CONTEXT_LENGTH" --max-running-requests "$MAX_RUNNING"
+  --mem-fraction-static "$MEM_FRACTION" --kv-cache-dtype bf16
+  --reasoning-parser qwen4 --tool-call-parser qwen4
+  --cuda-graph-max-bs-decode "$MAX_RUNNING" --chunked-prefill-size "$PREFILL_CHUNK"
+  --qsa-indexer-dtype fp8_e4m3
+  --disable-radix-cache
+  --speculative-algorithm DFLASH --speculative-draft-model-path /models/draft
+  --speculative-dflash-block-size "$DRAFT_BLOCK" --speculative-draft-kv-cache-dtype bf16
+  --speculative-use-block-verification
+  --no-ple-offload-embedding
+  --linear-attn-prefill-backend flashinfer --linear-attn-decode-backend flashinfer
+  --mamba-ssm-dtype bfloat16
+)
+
+cmd=(docker run -d --name "$NAME" --restart "$RESTART_POLICY" --gpus all --network host --ipc host
+  --ulimit memlock=-1 --ulimit stack=67108864
+  -e HF_HUB_OFFLINE=1 -e TORCH_CUDA_ARCH_LIST=12.1a -e FLASHINFER_CUDA_ARCH_LIST=12.1a -e CUTE_DSL_ARCH=sm_121a
+  -v "$TARGET_DIR:/models/target:ro" -v "$DRAFT_DIR:/models/draft:ro" -v "$CACHE_DIR:/root/.cache"
+  --entrypoint python3 "$IMAGE" "${args[@]}" "$@")
+
+if [[ ${DRY_RUN:-0} == 1 ]]; then
+  printf '%q ' "${cmd[@]}"; echo
+  exit 0
+fi
+docker rm "$NAME" >/dev/null 2>&1 || true
+"${cmd[@]}"
+echo "Started $NAME. First boot takes several minutes (weights, JIT, CUDA graphs)."
+echo "Ready when: curl -s http://$HOST:$PORT/v1/models   |   logs: docker logs -f $NAME"
