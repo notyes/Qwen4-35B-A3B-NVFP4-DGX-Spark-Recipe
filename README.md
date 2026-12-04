@@ -41,7 +41,7 @@ only helps when the start of a prompt repeats.
 ### ReplaySSM verify
 
 `--enable-linear-replayssm-spec` changes how the GDN (linear-attention) layers check drafted tokens: instead of saving a full
-state snapshot for every draft position, it keeps a short window of raw inputs and replays it. It is exact (same outputs) and
+state snapshot for every draft position, it keeps a short window of raw inputs and replays it. It passed my canary and
 gave me +12% code / +16% prose at 4 users. I also screened adaptive speculation, fused QK-norm+RoPE, the FlashInfer CUTLASS
 MoE runner, draft block 6 and an FP8 KV cache: none beat the baseline on my Spark (the FlashInfer CuTe-DSL MoE runner does
 not start on GB10).
