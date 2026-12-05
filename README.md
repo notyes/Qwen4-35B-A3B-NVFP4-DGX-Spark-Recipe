@@ -61,8 +61,8 @@ state, norms, embeddings, n-gram table, LM head, vision tower, NVFP4 experts and
 from [tonyd2wild's TensorFold recipe](https://github.com/tonyd2wild/Qwen4-35B-A3B-DGX-Spark), which converts BF16 dense
 tensors the same way for its fast mode.
 
-It is lossy (worst per-tensor relative error 2.7%), so I checked it on my own graded eval, same prompts, greedy, both
-profiles on the same Spark:
+It is lossy (worst per-tensor relative error 2.7%), so before switching my own server I tested it against the BF16
+(`lossless`) checkpoint. Results:
 
 | Test (thinking off unless noted) | `fast` (MXFP8) | `lossless` (BF16) |
 | --- | ---: | ---: |
@@ -73,8 +73,41 @@ profiles on the same Spark:
 | Code hidden in a ~16K-token prompt, 20 | 20 | 20 |
 | **Total** | **313 / 488** | **311 / 488** |
 
-On the paired arithmetic items, 14 were right only on `fast` and 12 only on `lossless`: a tie. It is a small eval, not a
-benchmark suite; if you need bit-identical output to RadixArk's checkpoint, use `lossless`. Cold prefill is about 1% slower.
+#### How I tested MXFP8 against BF16
+
+- **Same everything except the dense weights.** One DGX Spark, same pinned image, same launch flags (DFlash2 block 8,
+  ReplaySSM, prefix cache, 262K context, 4 concurrent). Only the mounted checkpoint differed: RadixArk's BF16-dense files vs
+  the converted MXFP8 files. I swapped the two servers on the same machine minutes apart (MXFP8 first, then BF16), so
+  hardware, clocks and drivers were identical.
+- **The eval:** [`scripts/quality_eval.py`](scripts/quality_eval.py), 488 prompts with fixed random seeds, so both models
+  get exactly the same questions. Temperature 0, 4 requests in flight, every answer graded by code, not by eye:
+  - arithmetic: 300 multi-digit `a*b`, `a*b-c`, `a-b*c` problems, thinking off, "reply with only the number", exact match;
+  - arithmetic with thinking on: 60 harder `a*b - c*d` problems, last number in the answer must match;
+  - code: 24 small Python functions (Roman numerals, interval merge, LCS, bracket matching...), asked twice each; the
+    returned code is executed against fixed test cases;
+  - tool calls: 60 requests against two tool schemas (weather, currency conversion); exactly one call, right function,
+    right arguments;
+  - long context: 20 prompts of ~16K tokens of sensor logs with one "vault override code" hidden at a random position;
+    exact recovery.
+- **Paired comparison.** Each item is scored on both models. 14 items were right only on MXFP8 and 12 only on BF16, all
+  of them arithmetic: 12 vs 10 with thinking off (where the model is near coin-flip, ~42%, on both) and 2 vs 2 with
+  thinking on. Code, tool calls and long-context recall were identical. That is a tie, not a measurable loss.
+- **A quick check before that** (9 tasks × 5 repeats: arithmetic, code, tool call, image, prose, 32K-token recall) also
+  scored 35/45 on both.
+- **Speed** is the sparkDash table at the top: both profiles measured on the same day with the same client. Cold prefill
+  was about 1% slower with MXFP8.
+- **Run-to-run note:** even BF16 does not give byte-identical text on repeated temperature-0 runs (speculative decoding and
+  batching change float order), so I compare graded correctness, not exact text.
+
+It is a small eval, not a benchmark suite. tonyd2wild reported an arithmetic drop for his MXFP8 mode on TensorFold; I did
+not see one here, likely because this conversion leaves the router, GDN gates and recurrent state in BF16. If you need
+output that matches RadixArk's checkpoint exactly, use `lossless`. To check on your own Spark, run the eval on each
+profile and compare:
+
+```bash
+python3 scripts/quality_eval.py fast.json        # with PROFILE=fast running
+python3 scripts/quality_eval.py lossless.json    # with the default profile running
+```
 
 ### Prefix cache: why agents need it
 
