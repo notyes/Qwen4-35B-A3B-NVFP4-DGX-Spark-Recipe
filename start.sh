@@ -4,7 +4,14 @@
 set -euo pipefail
 
 MODELS_DIR=${MODELS_DIR:-$HOME/qwen4}
-TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4}
+# PROFILE=lossless (default): RadixArk's checkpoint as published. PROFILE=fast: the same checkpoint with the BF16 dense
+# projections converted to MXFP8 by scripts/mx8_convert.py (lossy; see README).
+PROFILE=${PROFILE:-lossless}
+case $PROFILE in
+  lossless) TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4} ;;
+  fast) TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4-MXFP8} ;;
+  *) echo "PROFILE must be lossless or fast" >&2; exit 2 ;;
+esac
 DRAFT_DIR=${DRAFT_DIR:-$MODELS_DIR/Qwen4-35B-A3B-Dflash2}
 # lmsysorg/sglang Qwen4 day-0 image, linux/arm64, pinned by digest (SGLang 0.5.24.dev1+gcd1dc28).
 IMAGE=${IMAGE:-lmsysorg/sglang@sha256:ee7b5f2e97a68a122f172f26bbb6bc76f7f3e505999f302059364fd4d44eefaf}
@@ -55,6 +62,8 @@ args=(
   --mamba-ssm-dtype bfloat16
 )
 [[ $SLEEP_ON_IDLE == 1 ]] && args+=(--sleep-on-idle)
+# The converted checkpoint mixes NVFP4 experts with MXFP8 dense layers; keep the BF16 drafter unquantized.
+[[ $PROFILE == fast ]] && args+=(--quantization modelopt_mixed --speculative-draft-model-quantization unquant)
 
 cmd=(docker run -d --name "$NAME" --restart "$RESTART_POLICY" --gpus all --network host --ipc host
   --ulimit memlock=-1 --ulimit stack=67108864
