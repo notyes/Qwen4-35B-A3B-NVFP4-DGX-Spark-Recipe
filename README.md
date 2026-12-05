@@ -45,6 +45,8 @@ state snapshot for every draft position, it keeps a short window of raw inputs a
 gave me +12% code / +16% prose at 4 users. I also screened adaptive speculation, fused QK-norm+RoPE, the FlashInfer CUTLASS
 MoE runner, draft block 6 and an FP8 KV cache: none beat the baseline on my Spark (the FlashInfer CuTe-DSL MoE runner does
 not start on GB10).
+On 5 December I also tried a 16K prefill chunk (8K prefill 7% slower, 32K no faster) and the Triton GDN prefill kernel
+(prefill 9-10% slower); both lost.
 
 ### Prefix cache: why agents need it
 
@@ -55,9 +57,14 @@ the full history and long agent runs got slower step by step. With the radix cac
 | --- | ---: | ---: |
 | First request (cold) | 11.5 s | 0 |
 | Next agent turn (same history + new message) | **0.12 s** | 48,448 |
+| Exact repeat of the same request, `CACHE_LEVEL=3` | **1.9 s** | 40,960 |
+| Exact repeat, SGLang default checkpoint level 2 | 11.7 s | 0 |
 
 On this hybrid model SGLang also checkpoints the linear-attention (GDN) state. `--mamba-track-interval 1024` (`MAMBA_TRACK`)
 checkpoints less often than the default 256; on my Spark 256 cost about 7% prose decode at 1 user and 1024 did not.
+`--hybrid-cache-checkpoints-level 3` (`CACHE_LEVEL`) also saves the GDN state at prefill chunk boundaries. At the default
+level 2, an identical resend (retries, regenerate, benchmark replays) usually re-read the whole prompt; at level 3 it reuses
+everything up to the last checkpoint. Decode stayed within run-to-run noise in my 3-run screen.
 Responses carry `usage.prompt_tokens_details.cached_tokens` (`--enable-cache-report`), so you can check reuse.
 
 **Trade-off to know about:** this recipe is decode-first. Cold prompt processing is slower than vLLM. If your workload is
@@ -74,7 +81,7 @@ mostly huge new prompts with short answers, try the vLLM launcher in [`vllm/`](v
 | Context | 262,144 tokens, 4 concurrent requests |
 | KV cache | BF16 (target and draft) |
 | n-gram table | in RAM (`--no-ple-offload-embedding`) |
-| Prefix cache | SGLang radix cache, linear-attention state checkpoint every 1024 tokens; KV pool 856K tokens |
+| Prefix cache | SGLang radix cache, linear-attention state checkpoint every 1024 tokens, checkpoint level 3; KV pool 617K tokens |
 | Memory | `--mem-fraction-static 0.65`; lowest MemAvailable during the benchmark ~32 GiB |
 | Parsers | `qwen4` reasoning and tool-call parsers |
 
@@ -113,6 +120,9 @@ clients that send `medium` still work. Model-card sampling: thinking `temperatur
 
 ## Notes and gotchas
 
+- Idle, the SGLang scheduler busy-polls one CPU core (~100%). `SLEEP_ON_IDLE=1` adds `--sleep-on-idle` and drops that to
+  ~2% with no first-token penalty, but builds with it ran ~4% slower on single-user prose (9 runs vs 9), so it is off by
+  default. Thanks to Pett_K on X for flagging it.
 - Keep `--speculative-draft-kv-cache-dtype bf16`. RadixArk's card says the draft fails during CUDA graph capture with an FP4 KV cache.
 - `CUTE_DSL_ARCH=sm_121a`, `TORCH_CUDA_ARCH_LIST=12.1a` and `FLASHINFER_CUDA_ARCH_LIST=12.1a` are set for GB10.
 - On vLLM, the recipe default of 3 MTP tokens is slower on GB10 than 1, and the NVFP4 KV cache path is not built for sm_121;

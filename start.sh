@@ -19,6 +19,10 @@ DRAFT_BLOCK=${DRAFT_BLOCK:-8}
 PREFILL_CHUNK=${PREFILL_CHUNK:-8192}
 # Prefix (radix) cache: agent turns reuse the shared history. 1024 = how often linear-attention state is checkpointed.
 MAMBA_TRACK=${MAMBA_TRACK:-1024}
+# 3 = also checkpoint state at prefill chunk boundaries, so an exact repeat of a prompt is cached too (2 = SGLang default).
+CACHE_LEVEL=${CACHE_LEVEL:-3}
+# 1 = scheduler sleeps when idle (~1 CPU core -> ~2%), but cost me ~4% single-user decode. Off by default.
+SLEEP_ON_IDLE=${SLEEP_ON_IDLE:-0}
 RESTART_POLICY=${RESTART_POLICY:-unless-stopped}
 CACHE_DIR=${CACHE_DIR:-$MODELS_DIR/cache-sglang}
 
@@ -41,7 +45,7 @@ args=(
   --reasoning-parser qwen4 --tool-call-parser qwen4
   --cuda-graph-max-bs-decode "$MAX_RUNNING" --chunked-prefill-size "$PREFILL_CHUNK"
   --qsa-indexer-dtype fp8_e4m3
-  --enable-cache-report --mamba-track-interval "$MAMBA_TRACK"
+  --enable-cache-report --mamba-track-interval "$MAMBA_TRACK" --hybrid-cache-checkpoints-level "$CACHE_LEVEL"
   --enable-linear-replayssm-spec
   --speculative-algorithm DFLASH --speculative-draft-model-path /models/draft
   --speculative-dflash-block-size "$DRAFT_BLOCK" --speculative-draft-kv-cache-dtype bf16
@@ -50,6 +54,7 @@ args=(
   --linear-attn-prefill-backend flashinfer --linear-attn-decode-backend flashinfer
   --mamba-ssm-dtype bfloat16
 )
+[[ $SLEEP_ON_IDLE == 1 ]] && args+=(--sleep-on-idle)
 
 cmd=(docker run -d --name "$NAME" --restart "$RESTART_POLICY" --gpus all --network host --ipc host
   --ulimit memlock=-1 --ulimit stack=67108864
