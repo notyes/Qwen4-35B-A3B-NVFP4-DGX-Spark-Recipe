@@ -22,6 +22,8 @@ SERVED_NAME=${SERVED_NAME:-qwen4-35b-a3b-nvfp4}
 CONTEXT_LENGTH=${CONTEXT_LENGTH:-262144}
 MAX_RUNNING=${MAX_RUNNING:-4}
 MEM_FRACTION=${MEM_FRACTION:-0.65}
+ENABLE_DFLASH=${ENABLE_DFLASH:-1}
+PRESERVE_CONTAINER=${PRESERVE_CONTAINER:-0}
 DRAFT_BLOCK=${DRAFT_BLOCK:-8}
 PREFILL_CHUNK=${PREFILL_CHUNK:-8192}
 # Prefix (radix) cache: agent turns reuse the shared history. 1024 = how often linear-attention state is checkpointed.
@@ -37,10 +39,17 @@ if [[ $(find "$TARGET_DIR" -maxdepth 1 -name 'model-*-of-00011.safetensors' | wc
   echo "Target checkpoint incomplete in $TARGET_DIR (run ./scripts/download.sh)" >&2
   exit 1
 fi
-[[ -s $DRAFT_DIR/config.json && -s $DRAFT_DIR/model.safetensors ]] || {
-  echo "DFlash2 drafter missing in $DRAFT_DIR (run ./scripts/download.sh)" >&2
-  exit 1
-}
+if [[ $ENABLE_DFLASH != 0 && $ENABLE_DFLASH != 1 ]] ||
+   [[ $PRESERVE_CONTAINER != 0 && $PRESERVE_CONTAINER != 1 ]]; then
+  echo "ENABLE_DFLASH and PRESERVE_CONTAINER must each be 0 or 1" >&2
+  exit 2
+fi
+if [[ $ENABLE_DFLASH == 1 ]]; then
+  [[ -s $DRAFT_DIR/config.json && -s $DRAFT_DIR/model.safetensors ]] || {
+    echo "DFlash2 drafter missing in $DRAFT_DIR (run ./scripts/download.sh)" >&2
+    exit 1
+  }
+fi
 mkdir -p "$CACHE_DIR"
 
 args=(
@@ -53,29 +62,41 @@ args=(
   --cuda-graph-max-bs-decode "$MAX_RUNNING" --chunked-prefill-size "$PREFILL_CHUNK"
   --qsa-indexer-dtype fp8_e4m3
   --enable-cache-report --mamba-track-interval "$MAMBA_TRACK" --hybrid-cache-checkpoints-level "$CACHE_LEVEL"
-  --enable-linear-replayssm-spec
-  --speculative-algorithm DFLASH --speculative-draft-model-path /models/draft
-  --speculative-dflash-block-size "$DRAFT_BLOCK" --speculative-draft-kv-cache-dtype bf16
-  --speculative-use-block-verification
   --no-ple-offload-embedding
   --linear-attn-prefill-backend flashinfer --linear-attn-decode-backend flashinfer
   --mamba-ssm-dtype bfloat16
 )
+if [[ $ENABLE_DFLASH == 1 ]]; then
+  args+=(
+    --enable-linear-replayssm-spec
+    --speculative-algorithm DFLASH --speculative-draft-model-path /models/draft
+    --speculative-dflash-block-size "$DRAFT_BLOCK" --speculative-draft-kv-cache-dtype bf16
+    --speculative-use-block-verification
+  )
+fi
 [[ $SLEEP_ON_IDLE == 1 ]] && args+=(--sleep-on-idle)
 # The converted checkpoint mixes NVFP4 experts with MXFP8 dense layers; keep the BF16 drafter unquantized.
-[[ $PROFILE == fast ]] && args+=(--quantization modelopt_mixed --speculative-draft-model-quantization unquant)
+if [[ $PROFILE == fast ]]; then
+  args+=(--quantization modelopt_mixed)
+  [[ $ENABLE_DFLASH == 1 ]] && args+=(--speculative-draft-model-quantization unquant)
+fi
+
+draft_mount=()
+[[ $ENABLE_DFLASH == 1 ]] && draft_mount=(-v "$DRAFT_DIR:/models/draft:ro")
 
 cmd=(docker run -d --name "$NAME" --restart "$RESTART_POLICY" --gpus all --network host --ipc host
   --ulimit memlock=-1 --ulimit stack=67108864
   -e HF_HUB_OFFLINE=1 -e TORCH_CUDA_ARCH_LIST=12.1a -e FLASHINFER_CUDA_ARCH_LIST=12.1a -e CUTE_DSL_ARCH=sm_121a
-  -v "$TARGET_DIR:/models/target:ro" -v "$DRAFT_DIR:/models/draft:ro" -v "$CACHE_DIR:/root/.cache"
+  -v "$TARGET_DIR:/models/target:ro" "${draft_mount[@]}" -v "$CACHE_DIR:/root/.cache"
   --entrypoint python3 "$IMAGE" "${args[@]}" "$@")
 
 if [[ ${DRY_RUN:-0} == 1 ]]; then
   printf '%q ' "${cmd[@]}"; echo
   exit 0
 fi
-docker rm "$NAME" >/dev/null 2>&1 || true
+if [[ $PRESERVE_CONTAINER == 0 ]]; then
+  docker rm "$NAME" >/dev/null 2>&1 || true
+fi
 "${cmd[@]}"
 echo "Started $NAME. First boot takes several minutes (weights, JIT, CUDA graphs)."
 echo "Ready when: curl -s http://$HOST:$PORT/v1/models   |   logs: docker logs -f $NAME"

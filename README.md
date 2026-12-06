@@ -10,6 +10,8 @@ Two profiles: `lossless` (RadixArk's checkpoint as published) and `fast` (I conv
 On my Spark it decodes faster than my tuned [Qwen3.8 Flash-Next TensorFold setup](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next)
 (153 / 403 tok/s) and about 3x faster than the same checkpoint on vLLM with MTP.
 
+**Experimental Thai output repair:** [Wisp BF16 head on SGLang](WISP-THAI.md). The default models and launch behavior are unchanged.
+
 ## sparkDash Decode Bench
 
 Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash) 1.8.6 `DecodeBench` on the Spark itself (no network hop),
